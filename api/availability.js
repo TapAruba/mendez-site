@@ -1,3 +1,4 @@
+import { smoobuFetch, smoobuKey } from './_lib/smoobu.js';
 // Server-side only. Self-contained seasonal pricing engine — the total is always
 // computable from the published rate table below, independent of whether Smoobu has
 // day-rates loaded for the requested dates. If a Smoobu apartment ID is supplied,
@@ -68,12 +69,10 @@ export default async function handler(req, res) {
   var available = null; // unknown by default — this villa has no live Smoobu calendar yet
 
   if (apartment) {
-    var key = (process.env.SMOOBU_API_KEY || '').trim();
+    var key = smoobuKey();
     if (key) {
       try {
-        var url = 'https://login.smoobu.com/api/rates?apartments[]=' + encodeURIComponent(apartment) +
-          '&start_date=' + arrival + '&end_date=' + departure;
-        var r = await fetch(url, { headers: { 'Api-Key': key, 'Content-Type': 'application/json' } });
+        var r = await smoobuFetch('/api/rates', { params: [['apartments[]', apartment], ['start_date', arrival], ['end_date', departure]] });
         if (r.ok) {
           var j = await r.json();
           var days = (j && j.data && j.data[apartment]) || {};

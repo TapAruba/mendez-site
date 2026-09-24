@@ -1,8 +1,10 @@
 // Server-side only. Per-day availability map for the booking calendar.
 // { ok:true, days:{ 'YYYY-MM-DD': true|false } }  — true = available night.
 // Returns { ok:false, offline:true } until SMOOBU_API_KEY authenticates.
+import { smoobuFetch, smoobuKey } from './_lib/smoobu.js';
+
 export default async function handler(req, res) {
-  const key = (process.env.SMOOBU_API_KEY || '').trim();
+  const key = smoobuKey();
   const { apartment, from, to } = req.query || {};
   const DATE = /^\d{4}-\d{2}-\d{2}$/;
   if (!key) return res.status(200).json({ ok: false, offline: true });
@@ -14,9 +16,7 @@ export default async function handler(req, res) {
   if ((end - start) / 86400000 > 130) return res.status(400).json({ ok: false, error: 'range too large' });
 
   try {
-    const url = 'https://login.smoobu.com/api/rates?apartments[]=' + encodeURIComponent(apartment) +
-      '&start_date=' + from + '&end_date=' + to;
-    const r = await fetch(url, { headers: { 'Api-Key': key, 'Content-Type': 'application/json' } });
+    const r = await smoobuFetch('/api/rates', { params: [['apartments[]', apartment], ['start_date', from], ['end_date', to]] });
     if (!r.ok) return res.status(200).json({ ok: false, offline: true, status: r.status });
     const j = await r.json();
     const raw = (j && j.data && j.data[apartment]) || {};

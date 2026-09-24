@@ -1,10 +1,12 @@
 // Server-side only. Creates a direct-booking reservation request in Smoobu.
 // Ana confirms it there and sends the guest a secure payment link — no card data touches this site.
+import { smoobuFetch, smoobuKey } from './_lib/smoobu.js';
+
 const CHANNEL_ID = 1638239; // website / direct-booking channel
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'POST only' });
-  const key = (process.env.SMOOBU_API_KEY || '').trim();
+  const key = smoobuKey();
   if (!key) return res.status(200).json({ ok: false, offline: true });
 
   let b = req.body;
@@ -44,10 +46,9 @@ export default async function handler(req, res) {
   noticeParts.push('Sent from mendez-site direct booking form.');
 
   try {
-    const r = await fetch('https://login.smoobu.com/api/reservations', {
+    const r = await smoobuFetch('/api/reservations', {
       method: 'POST',
-      headers: { 'Api-Key': key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: {
         arrivalDate: b.arrival,
         departureDate: b.departure,
         apartmentId: Number(b.apartmentId),
@@ -60,7 +61,7 @@ export default async function handler(req, res) {
         adults: Math.max(1, Math.min(16, Number(b.guests) || 2)),
         children: 0,
         notice: noticeParts.join('\n')
-      })
+      }
     });
     const j = await r.json().catch(() => null);
     if (!r.ok) return res.status(200).json({ ok: false, status: r.status, detail: j && (j.detail || j.title) });
