@@ -13,7 +13,7 @@ const FROM = 'Méndez Estates <bookings@taparuba.com>';
 const CREAM = '#F2ECE2', LAGOON = '#0F2E36', TEAL = '#2C6E77', ACC = '#4FAAB2', MUTED = '#6B7C7F';
 
 const esc = (s = '') =>
-  String(s).replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+  String(s).replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const money = (n) =>
   typeof n === 'number' && isFinite(n) ? '$' + Math.round(n).toLocaleString('en-US') : null;
