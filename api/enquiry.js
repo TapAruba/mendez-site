@@ -1,3 +1,6 @@
+import { validateBooking } from './_lib/validate.js';
+import { checkRequest, sendError } from './_lib/guard.js';
+
 // Méndez Estates — booking-request handler (Vercel serverless function)
 // Used by villas that are NOT on Smoobu (currently Maxwell, at Ana's request):
 // the guest submits once and Ana receives the fully-priced request by email.
@@ -24,32 +27,34 @@ const row = (label, value) =>
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return res.status(405).json({ ok: false, error: 'POST only' });
   }
 
   try {
-    const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
-    const {
-      villa = '', arrival = '', departure = '', nights = '', guests = '',
-      name = '', email = '', phone = '', country = '',
-      message = '', breakdown = null, company = '',
-    } = body;
+    let body = req.body;
+    if (typeof body === 'string') { try { body = JSON.parse(body); } catch { body = null; } }
 
     // honeypot — bots fill this hidden field
-    if (company) return res.status(200).json({ ok: true });
+    if (body && body.company) return res.status(200).json({ ok: true });
 
-    if (!name.trim() || !email.trim() || !arrival || !departure) {
-      return res.status(400).json({ error: 'Name, email and dates are required.' });
-    }
+    // Dates, guests and contact details are checked here and the price is recomputed
+    // from our own rate table — nothing the browser says about the total is used.
+    const v = validateBooking(body);
+    if (v.error) return sendError(res, 400, v.error);
+    const blocked = await checkRequest(req, body);
+    if (blocked) return sendError(res, blocked.status, blocked.error);
+
+    const { villaLabel: villa, arrival, departure, guests, name, email, phone, country, message, quote } = v;
+    const nights = quote.nights;
 
     const apiKey = process.env.RESEND_API_KEY;
-    if (!apiKey) return res.status(500).json({ error: 'Email service not configured.' });
+    if (!apiKey) return res.status(500).json({ ok: false, error: 'offline' });
 
-    // Itemised quote exactly as the guest saw it on the site, so Ana can confirm
+    // Itemised quote from the same engine the guest saw on the site, so Ana can confirm
     // against her own numbers before sending the payment link.
     let quoteBlock = '';
-    if (breakdown && typeof breakdown === 'object') {
-      const b = breakdown;
+    {
+      const b = quote;
       const line = (l, v) =>
         v == null ? '' :
         `<tr><td style="padding:5px 0;color:${MUTED};font-size:14px">${esc(l)}</td>` +
@@ -58,13 +63,14 @@ export default async function handler(req, res) {
       quoteBlock = `
         <div style="margin-top:20px;padding:18px 20px;background:${CREAM};border-radius:12px">
           <div style="font-size:13px;color:${TEAL};letter-spacing:.08em;text-transform:uppercase;margin-bottom:10px">
-            Estimate shown to guest${b.seasonLabel ? ` · ${esc(b.seasonLabel)}` : ''}
+            Site estimate${b.seasonLabel ? ` · ${esc(b.seasonLabel)}` : ''}
           </div>
           <table style="width:100%;border-collapse:collapse">
-            ${line('Stay', money(b.stay))}
-            ${line('Cleaning', money(b.cleaning))}
-            ${line('Taxes', money(b.taxes))}
-            ${line('Card fee', money(b.cardFee))}
+            ${line('Stay', money(b.accommodationSubtotal))}
+            ${b.additionalGuestFee ? line('Additional guests', money(b.additionalGuestFee)) : ''}
+            ${line('Cleaning', money(b.cleaningFee))}
+            ${line('Taxes', money(b.governmentTax + b.environmentalTax))}
+            ${line('Card fee', money(b.creditCardFee))}
             <tr><td style="padding:10px 0 0;border-top:1px solid #DCD3C4;font-weight:600;color:${LAGOON}">Total</td>
                 <td style="padding:10px 0 0;border-top:1px solid #DCD3C4;text-align:right;font-weight:600;color:${LAGOON}">${esc(money(b.total) || '—')}</td></tr>
           </table>
@@ -122,7 +128,7 @@ export default async function handler(req, res) {
       `Phone:      ${phone}`,
       `Country:    ${country}`,
       message.trim() ? `\nMessage:\n${message}` : '',
-      breakdown && breakdown.total ? `\nEstimate shown to guest: ${money(breakdown.total)} total (incl. cleaning, taxes & card fee).` : '',
+      `\nSite estimate: ${money(quote.total)} total (incl. cleaning, taxes & card fee).`,
     ].filter(Boolean).join('\n');
 
     const resp = await fetch('https://api.resend.com/emails', {
@@ -141,12 +147,12 @@ export default async function handler(req, res) {
     if (!resp.ok) {
       const detail = await resp.text();
       console.error('Resend error:', detail);
-      return res.status(502).json({ error: 'Could not send your request.' });
+      return res.status(502).json({ ok: false, error: 'offline' });
     }
 
     return res.status(200).json({ ok: true });
   } catch (err) {
     console.error(err);
-    return res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    return res.status(500).json({ ok: false, error: 'offline' });
   }
 }

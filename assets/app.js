@@ -562,6 +562,61 @@
       sync(); build();
     })();
 
+    // --- anti-bot check (Cloudflare Turnstile) -------------------------------------
+    // /api/config says whether it is switched on. Off = the form works without it.
+    var guardOn = false, guardToken = '', guardId = null;
+    var guardReady = fetch('/api/config').then(function(r){ return r.json(); }).then(function(j){
+      if (!j || !j.turnstileSiteKey || !submitBtn) return;
+      guardOn = true;
+      var box = document.createElement('div');
+      box.style.margin = '0 0 14px';
+      submitBtn.parentNode.insertBefore(box, submitBtn);
+      window.onGuardLoad = function(){
+        guardId = window.turnstile.render(box, {
+          sitekey: j.turnstileSiteKey,
+          callback: function(t){ guardToken = t; },
+          'expired-callback': function(){ guardToken = ''; },
+          'error-callback': function(){ guardToken = ''; }
+        });
+      };
+      var s = document.createElement('script');
+      s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onGuardLoad';
+      s.async = true;
+      document.head.appendChild(s);
+    }).catch(function(){});
+    // Each token works once: hand it over, then ask for a fresh one. Waits up to 10 s.
+    function takeToken(){
+      return guardReady.then(function(){
+        if (!guardOn) return '';
+        return new Promise(function(done){
+          var t0 = Date.now();
+          (function poll(){
+            if (guardToken || Date.now() - t0 > 10000){
+              var t = guardToken; guardToken = '';
+              return done(t);
+            }
+            setTimeout(poll, 200);
+          })();
+        });
+      });
+    }
+    function freshToken(){
+      guardToken = '';
+      if (guardId !== null && window.turnstile) window.turnstile.reset(guardId);
+    }
+    var ERRORS = {
+      name: 'Please check your name.',
+      email: 'Please check your email address.',
+      phone: 'Please check your phone number, including the country code.',
+      country: 'Please tell us the country you live in.',
+      guests: 'Please check the number of guests for this villa.',
+      dates: 'Please choose your dates again.',
+      min_stay: 'Those dates are shorter than the minimum stay.',
+      unavailable: 'Those dates were just booked. Please choose different dates.',
+      captcha: 'We couldn’t confirm you’re a person. Please complete the check above the button and try again.',
+      too_many: 'Too many attempts. Please wait a few minutes, or write to Ana on WhatsApp: +297 592 2325.'
+    };
+
     function showSent(){
       bookForm.hidden = true;
       var sent = document.getElementById('bookSent');
@@ -571,6 +626,7 @@
     // Villas without a Smoobu apartment (currently Maxwell) can't be booked through
     // /api/book — hand the fully-priced request to Ana by email/WhatsApp instead.
     function composeEnquiry(){
+      if (!lastQuote){ quoteCheck(); return; }
       var el = bookForm.elements;
       var g = function(n){ var v = el[n] ? String(el[n].value).trim() : ''; return v || '—'; };
       var extras = [].slice.call(bookForm.querySelectorAll('input[name="extra"]:checked')).map(function(c){ return c.value; });
@@ -610,10 +666,11 @@
       var el = bookForm.elements;
       var g = function(n){ var v = el[n] ? String(el[n].value).trim() : ''; return v; };
       if (submitBtn){ submitBtn.disabled = true; submitBtn.textContent = 'Sending…'; }
-      fetch('/api/enquiry', {
+      takeToken().then(function(token){ return fetch('/api/enquiry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          token: token,
           villa: g('villa'),
           arrival: lastQuote.arrival,
           departure: lastQuote.departure,
@@ -621,10 +678,9 @@
           guests: lastQuote.guests,
           name: g('name'), email: g('email'),
           phone: g('phone'), country: g('country'),
-          message: g('msg'),
-          breakdown: lastQuote.breakdown
+          message: g('msg')
         })
-      }).then(function(r){ return r.json(); }).then(function(j){
+      }); }).then(function(r){ return r.json(); }).then(function(j){
         if (submitBtn){ submitBtn.disabled = false; submitBtn.textContent = 'Reserve Now'; }
         if (j && j.ok){
           var title = document.getElementById('bsTitle'), text = document.getElementById('bsText');
@@ -635,6 +691,8 @@
           showSent();
           return;
         }
+        freshToken();
+        if (j && ERRORS[j.error]){ renderReserveError(ERRORS[j.error]); return; }
         composeEnquiry();
       }).catch(function(){
         if (submitBtn){ submitBtn.disabled = false; submitBtn.textContent = 'Reserve Now'; }
@@ -648,38 +706,40 @@
       var g = function(n){ var v = el[n] ? String(el[n].value).trim() : ''; return v || '—'; };
       var extras = [].slice.call(bookForm.querySelectorAll('input[name="extra"]:checked')).map(function(c){ return c.value; });
       if (submitBtn){ submitBtn.disabled = true; submitBtn.textContent = 'Reserving…'; }
-      fetch('/api/book', {
+      takeToken().then(function(token){ return fetch('/api/book', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          apartmentId: lastQuote.apartmentId,
+          token: token,
+          villa: g('villa'),
           arrival: lastQuote.arrival,
           departure: lastQuote.departure,
           guests: lastQuote.guests,
           name: g('name'), email: g('email'),
           phone: g('phone'), country: g('country'),
-          breakdown: lastQuote.breakdown,
           extras: extras, message: el.msg ? el.msg.value : ''
         })
-      }).then(function(r){ return r.json(); }).then(function(j){
+      }); }).then(function(r){ return r.json(); }).then(function(j){
         if (j && j.ok){ showSent(); return; }
         if (submitBtn){ submitBtn.disabled = false; submitBtn.textContent = 'Reserve Now'; }
-        renderReserveError();
+        freshToken();
+        renderReserveError(j && ERRORS[j.error]);
       }).catch(function(){
         if (submitBtn){ submitBtn.disabled = false; submitBtn.textContent = 'Reserve Now'; }
+        freshToken();
         renderReserveError();
       });
     }
 
-    function renderReserveError(){
+    function renderReserveError(text){
       if (!bsum) return;
       bsum.hidden = false; bsum.className = 'bsum bs-bad bsum-error';
       bsum.innerHTML = '<div class="bsum-status">We couldn’t complete your reservation</div>' +
-        '<div class="bsum-note">Please try again in a moment.</div>' +
+        '<div class="bsum-note">' + (text || 'Please try again in a moment.') + '</div>' +
         '<button type="button" class="btn btn--fill" id="bsumRetry">Try again</button>';
       bsum.scrollIntoView({ behavior: 'smooth', block: 'center' });
       var retry = document.getElementById('bsumRetry');
-      if (retry) retry.addEventListener('click', submitReservation);
+      if (retry) retry.addEventListener('click', function(){ if (bookForm.reportValidity() && lastQuote) submitReservation(); else if (!lastQuote) quoteCheck(); });
     }
 
     bookForm.addEventListener('submit', function(e){

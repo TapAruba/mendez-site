@@ -1,70 +1,90 @@
 // Server-side only. Creates a direct-booking reservation request in Smoobu.
 // Ana confirms it there and sends the guest a secure payment link — no card data touches this site.
 import { smoobuFetch, smoobuKey } from './_lib/smoobu.js';
+import { validateBooking, nightsBetween } from './_lib/validate.js';
+import { checkRequest, sendError } from './_lib/guard.js';
 
-const CHANNEL_ID = 1638239; // website / direct-booking channel
+const CHANNEL_ID = 1638239;  // website / direct-booking channel
+const NAIMA_ID = 1218098;    // the only villa booked through Smoobu; never taken from the browser
+
+// false only when Smoobu clearly says a night is taken; null when it can't be checked.
+async function isAvailable(arrival, departure) {
+  try {
+    const r = await smoobuFetch('/api/rates', {
+      params: [['apartments[]', NAIMA_ID], ['start_date', arrival], ['end_date', departure]]
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    const days = j && j.data && j.data[NAIMA_ID];
+    if (!days) return null;
+    const start = Date.parse(arrival + 'T00:00:00Z');
+    for (let i = 0; i < nightsBetween(arrival, departure); i++) {
+      const day = days[new Date(start + i * 86400000).toISOString().slice(0, 10)];
+      if (!day || day.available !== 1) return false;
+    }
+    return true;
+  } catch (e) {
+    return null;
+  }
+}
+
+const money = n => '$' + Math.round(n).toLocaleString('en-US');
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'POST only' });
-  const key = smoobuKey();
-  if (!key) return res.status(200).json({ ok: false, offline: true });
+  if (!smoobuKey()) return res.status(200).json({ ok: false, offline: true });
 
   let b = req.body;
   if (typeof b === 'string') { try { b = JSON.parse(b); } catch { b = null; } }
-  const DATE = /^\d{4}-\d{2}-\d{2}$/;
-  if (!b || !b.apartmentId || !DATE.test(b.arrival || '') || !DATE.test(b.departure || '') ||
-      b.arrival >= b.departure || !b.name || !b.email || !/.+@.+\..+/.test(b.email) ||
-      !b.phone || !String(b.phone).trim() || !b.country || !String(b.country).trim()) {
-    return res.status(400).json({ ok: false, error: 'bad params' });
-  }
+  const v = validateBooking(b, { onlyVilla: 'naima' });
+  if (v.error) return sendError(res, 400, v.error);
+  const blocked = await checkRequest(req, b);
+  if (blocked) return sendError(res, blocked.status, blocked.error);
 
-  const name = String(b.name).trim().slice(0, 120);
-  const sp = name.indexOf(' ');
-  const firstName = sp > 0 ? name.slice(0, sp) : name;
-  const lastName = sp > 0 ? name.slice(sp + 1) : '—';
-  const noticeParts = [];
-  if (b.extras && b.extras.length) noticeParts.push('Extras requested: ' + [].concat(b.extras).join(', ').slice(0, 300));
-  if (b.message) noticeParts.push(String(b.message).slice(0, 800));
-  const bd = b.breakdown && typeof b.breakdown === 'object' ? b.breakdown : null;
-  const money = function(n){ return '$' + Math.round(Number(n) || 0).toLocaleString('en-US'); };
-  if (bd){
-    noticeParts.push(
-      'Price breakdown shown to guest (' + (bd.seasonLabel || '') + '):\n' +
-      '  Nightly rate: ' + money(bd.nightlyRate) + '\n' +
-      '  Accommodation subtotal: ' + money(bd.accommodationSubtotal) + '\n' +
-      '  Cleaning fee: ' + money(bd.cleaningFee) + '\n' +
-      '  Government tax: ' + money(bd.governmentTax) + '\n' +
-      '  Environmental tax: ' + money(bd.environmentalTax) + '\n' +
-      '  Additional guest fee: ' + money(bd.additionalGuestFee) + '\n' +
-      '  Credit card fee: ' + money(bd.creditCardFee) + '\n' +
-      '  TOTAL: ' + money(bd.total)
-    );
-  } else {
-    const est = Number(b.estimate);
-    if (est > 0 && est < 1000000) noticeParts.push('Site estimate shown to guest: $' + est + '.');
-  }
-  noticeParts.push('Sent from mendez-site direct booking form.');
+  const available = await isAvailable(v.arrival, v.departure);
+  if (available === false) return sendError(res, 409, 'unavailable');
+
+  const sp = v.name.indexOf(' ');
+  const q = v.quote; // computed on the server from our own rate table
+  const notice = [
+    'Site price (' + q.seasonLabel + '):\n' +
+    '  Nightly rate: ' + money(q.nightlyRate) + '\n' +
+    '  Accommodation subtotal: ' + money(q.accommodationSubtotal) + '\n' +
+    '  Cleaning fee: ' + money(q.cleaningFee) + '\n' +
+    '  Government tax: ' + money(q.governmentTax) + '\n' +
+    '  Environmental tax: ' + money(q.environmentalTax) + '\n' +
+    '  Additional guest fee: ' + money(q.additionalGuestFee) + '\n' +
+    '  Credit card fee: ' + money(q.creditCardFee) + '\n' +
+    '  TOTAL: ' + money(q.total)
+  ];
+  if (available === null) notice.push('Availability could not be checked automatically. Please check the calendar.');
+  if (v.extras.length) notice.push('Extras requested: ' + v.extras.join(', ').slice(0, 300));
+  if (v.message) notice.push('Message written by the guest: ' + v.message);
+  notice.push('Sent from mendez-site direct booking form.');
 
   try {
     const r = await smoobuFetch('/api/reservations', {
       method: 'POST',
       body: {
-        arrivalDate: b.arrival,
-        departureDate: b.departure,
-        apartmentId: Number(b.apartmentId),
+        arrivalDate: v.arrival,
+        departureDate: v.departure,
+        apartmentId: NAIMA_ID,
         channelId: CHANNEL_ID,
-        firstName,
-        lastName,
-        email: String(b.email).trim().slice(0, 200),
-        phone: String(b.phone).trim().slice(0, 40),
-        country: String(b.country).trim().slice(0, 80),
-        adults: Math.max(1, Math.min(16, Number(b.guests) || 2)),
+        firstName: sp > 0 ? v.name.slice(0, sp) : v.name,
+        lastName: sp > 0 ? v.name.slice(sp + 1) : '—',
+        email: v.email,
+        phone: v.phone,
+        country: v.country,
+        adults: v.guests,
         children: 0,
-        notice: noticeParts.join('\n')
+        notice: notice.join('\n')
       }
     });
     const j = await r.json().catch(() => null);
-    if (!r.ok) return res.status(200).json({ ok: false, status: r.status, detail: j && (j.detail || j.title) });
+    if (!r.ok) {
+      console.error('Smoobu error:', r.status, j && (j.detail || j.title));
+      return res.status(200).json({ ok: false, status: r.status });
+    }
     res.status(200).json({ ok: true, id: j && j.id });
   } catch (e) {
     res.status(200).json({ ok: false, offline: true });
